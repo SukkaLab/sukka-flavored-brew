@@ -44,10 +44,39 @@ class CurlDownloadStrategy
       .returns(T.nilable(SystemCommand::Result))
   }
   def _curl_download(resolved_url, to, timeout)
-    return curl_download(resolved_url, to:, try_partial: @try_partial, timeout:) unless @defer_filename
+    end_time = Time.now + timeout if timeout
+    unless @defer_filename
+      downloaded = begin
+        @using_aria2c = true
+        Utils::Aria2c.download(
+          resolved_url,
+          to:,
+          timeout:,
+          expected_size:      @file_size,
+          allow_unknown_size: meta[:bottle] == true,
+          last_modified:      @last_modified,
+          headers:            meta.fetch(:headers, []),
+          cookies:            meta[:cookies],
+          referer:            meta[:referer],
+          user:               meta[:user],
+          user_agent:         _curl_user_agent,
+          quiet:              quiet?,
+          verbose:            Context.current.verbose?,
+        )
+      ensure
+        @using_aria2c = false
+      end
+      return if downloaded
+    end
+
+    remaining_timeout = Utils::Timer.remaining!(end_time)
+    unless @defer_filename
+      return curl_download(resolved_url, to:, try_partial: @try_partial, timeout: remaining_timeout)
+    end
 
     Tempfile.create("brew-download-headers") do |headers|
-      result = curl_download("--dump-header", headers.path, url, to:, try_partial: @try_partial, timeout:)
+      result = curl_download("--dump-header", headers.path, url, to:, try_partial: @try_partial,
+                             timeout: remaining_timeout)
       metadata = parse_url_metadata(url, parse_curl_output(headers.read).fetch(:responses))
       @resolved_info_cache[url] = metadata
       _, _, @last_modified, @file_size, = metadata
