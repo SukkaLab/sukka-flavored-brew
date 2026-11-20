@@ -4,6 +4,7 @@
 require "extend/ENV/sensitive"
 require "timeout"
 require "utils/timer"
+require "utils/aria2c"
 
 # Strategy for downloading files using `curl`.
 #
@@ -43,6 +44,7 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
     @file_size = T.let(nil, T.nilable(Integer))
     @last_modified = T.let(nil, T.nilable(Time))
     @fetch_end_time = T.let(nil, T.nilable(Time))
+    @using_aria2c = T.let(false, T::Boolean)
 
     # Merge `:header` with `:headers`.
     headers ||= []
@@ -52,6 +54,7 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
     use_download_headers = instance_of?(CurlDownloadStrategy) && url.start_with?("http://", "https://") &&
                            url.exclude?(EnvSensitive::DEFERRED_PLACEHOLDER_PREFIX) && mirrors.empty? &&
                            Homebrew::EnvConfig.artifact_domain.blank? &&
+                           (Homebrew::EnvConfig.no_aria2c? || Utils::Aria2c.executable.nil?) &&
                            [headers, user, cookies, referer, user_agent].none?(&:present?)
     @use_download_headers = T.let(use_download_headers, T::Boolean)
     super
@@ -207,6 +210,10 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
 
   sig { override.returns(T.nilable(Integer)) }
   def fetched_size
+    if @using_aria2c || Utils::Aria2c.control_file(temporary_path).exist?
+      return Utils::Aria2c.fetched_size(temporary_path, total_size: @file_size) || super
+    end
+
     if use_download_headers? && @cached_location.nil?
       size = File.size?(temporary_path)
       return size if size || cache_empty?
@@ -217,7 +224,7 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
   sig { override.void }
   def clear_cache
     super if !use_download_headers? || !cache_empty?
-    rm_rf(temporary_path)
+    rm_rf([temporary_path, Utils::Aria2c.control_file(temporary_path)])
   end
 
   sig { params(timeout: T.nilable(T.any(Float, Integer))).returns([T.nilable(Time), Integer]) }
@@ -386,10 +393,39 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
       .returns(T.nilable(SystemCommand::Result))
   }
   def _curl_download(resolved_url, to, timeout)
-    return curl_download(resolved_url, to:, try_partial: @try_partial, timeout:) unless @defer_filename
+    end_time = Time.now + timeout if timeout
+    unless @defer_filename
+      downloaded = begin
+        @using_aria2c = true
+        Utils::Aria2c.download(
+          resolved_url,
+          to:,
+          timeout:,
+          expected_size:      @file_size,
+          allow_unknown_size: meta[:bottle] == true,
+          last_modified:      @last_modified,
+          headers:            meta.fetch(:headers, []),
+          cookies:            meta[:cookies],
+          referer:            meta[:referer],
+          user:               meta[:user],
+          user_agent:         _curl_user_agent,
+          quiet:              quiet?,
+          verbose:            Context.current.verbose?,
+        )
+      ensure
+        @using_aria2c = false
+      end
+      return if downloaded
+    end
+
+    remaining_timeout = Utils::Timer.remaining!(end_time)
+    unless @defer_filename
+      return curl_download(resolved_url, to:, try_partial: @try_partial, timeout: remaining_timeout)
+    end
 
     Tempfile.create("brew-download-headers") do |headers|
-      result = curl_download("--dump-header", headers.path, url, to:, try_partial: @try_partial, timeout:)
+      result = curl_download("--dump-header", headers.path, url, to:, try_partial: @try_partial,
+                             timeout: remaining_timeout)
       metadata = parse_url_metadata(url, parse_curl_output(headers.read).fetch(:responses))
       @resolved_info_cache[url] = metadata
       _, _, @last_modified, @file_size, = metadata
