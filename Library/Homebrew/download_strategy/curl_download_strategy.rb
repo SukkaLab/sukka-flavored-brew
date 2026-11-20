@@ -4,6 +4,7 @@
 require "extend/ENV/sensitive"
 require "timeout"
 require "utils/timer"
+require "utils/aria2c"
 
 # Strategy for downloading files using `curl`.
 #
@@ -46,6 +47,7 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
     @file_size = T.let(nil, T.nilable(Integer))
     @last_modified = T.let(nil, T.nilable(Time))
     @fetch_end_time = T.let(nil, T.nilable(Time))
+    @using_aria2c = T.let(false, T::Boolean)
 
     # Merge `:header` with `:headers`.
     headers ||= []
@@ -56,6 +58,7 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
     use_download_headers = instance_of?(CurlDownloadStrategy) && url.start_with?("http://", "https://") &&
                            url.exclude?(EnvSensitive::DEFERRED_PLACEHOLDER_PREFIX) && mirrors.empty? &&
                            Homebrew::EnvConfig.artifact_domain.blank? &&
+                           (Homebrew::EnvConfig.no_aria2c? || Utils::Aria2c.executable.nil?) &&
                            [headers, user, cookies, referer, custom_user_agent].none?(&:present?)
     @use_download_headers = T.let(use_download_headers, T::Boolean)
     super
@@ -89,6 +92,10 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
 
   sig { override.returns(T.nilable(Integer)) }
   def fetched_size
+    if @using_aria2c || Utils::Aria2c.control_file(temporary_path).exist?
+      return Utils::Aria2c.fetched_size(temporary_path, total_size: @file_size) || super
+    end
+
     if use_download_headers? && @cached_location.nil?
       size = File.size?(temporary_path)
       return size if size || cache_empty?
@@ -99,7 +106,7 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
   sig { override.void }
   def clear_cache
     super if !use_download_headers? || !cache_empty?
-    rm_rf(temporary_path)
+    rm_rf([temporary_path, Utils::Aria2c.control_file(temporary_path)])
   end
 
   sig { void }
