@@ -34,7 +34,9 @@ class AbstractFileDownloadStrategy < AbstractDownloadStrategy
   def cached_location
     return @cached_location if @cached_location
 
-    downloads = Pathname.glob("#{cache_prefix}--*").reject { |path| path.extname.end_with?(".incomplete") }
+    downloads = Pathname.glob("#{cache_prefix}--*").reject do |path|
+      path.extname.end_with?(".incomplete") || path.to_s.end_with?(".incomplete.aria2")
+    end
 
     @cached_location = if downloads.one?
       downloads.fetch(0)

@@ -6,7 +6,7 @@ module Homebrew
     class << self
       sig { params(pathname: Pathname).returns(T::Boolean) }
       def incomplete?(pathname)
-        pathname.extname.end_with?(".incomplete")
+        pathname.extname.end_with?(".incomplete") || pathname.to_s.end_with?(".incomplete.aria2")
       end
 
       sig { params(pathname: Pathname).returns(T::Boolean) }
