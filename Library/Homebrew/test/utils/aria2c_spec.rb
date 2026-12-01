@@ -451,6 +451,56 @@ RSpec.describe Utils::Aria2c do
       ])
     end
 
+    it "streams real downloaded bytes over stdout when on_progress is provided in quiet mode" do
+      args_log = test_root/"args.log"
+      fake_aria2c.write <<~SH
+        #!/bin/sh
+        printf '%s\n' "$@" > "#{args_log}"
+        dir=""
+        out=""
+        for arg in "$@"; do
+          case "$arg" in
+            --dir=*) dir="${arg#--dir=}" ;;
+            --out=*) out="${arg#--out=}" ;;
+          esac
+        done
+        printf '[#a1b2c3 1024B/4096B(25%%) CN:4 DL:1024B ETA:3s]\n'
+        printf '[#a1b2c3 4096B/0B CN:1 DL:3072B]\n'
+        printf 'payload' > "${dir}/${out}"
+        exit 0
+      SH
+      fake_aria2c.chmod(0755)
+      reported = T.let([], T::Array[[Integer, T.nilable(Integer)]])
+
+      result = described_class.download(
+        "https://example.com/app.dmg",
+        to:            destination,
+        expected_size: 7,
+        quiet:         true,
+        on_progress:   ->(bytes, total) { reported << [bytes, total] },
+      )
+      logged_args = args_log.read.lines(chomp: true)
+      progress_flags = logged_args & %w[
+        --show-console-readout=false
+        --human-readable=false
+        --enable-color=false
+        --console-log-level=error
+        --summary-interval=1
+        --quiet=true
+      ]
+      expect([result, reported, progress_flags]).to eq([
+        true,
+        [[1024, 4096], [4096, nil]],
+        %w[
+          --show-console-readout=false
+          --human-readable=false
+          --enable-color=false
+          --console-log-level=error
+          --summary-interval=1
+        ],
+      ])
+    end
+
     it "preserves a non-empty curl partial without an .aria2 control file and falls back to curl" do
       destination.dirname.mkpath
       destination.write "stale curl partial"
@@ -639,19 +689,6 @@ RSpec.describe Utils::Aria2c do
     end
   end
 
-  describe ".fetched_size" do
-    it "returns nil when the file does not exist" do
-      expect(described_class.fetched_size(destination)).to be_nil
-    end
-
-    it "clamps allocated disk blocks to total_size" do
-      destination.dirname.mkpath
-      destination.write "a" * 8192
-
-      expect(described_class.fetched_size(destination, total_size: 100)).to eq(100)
-    end
-  end
-
   describe "cache discovery and cleanup with .incomplete.aria2" do
     it "does not adopt an .incomplete.aria2 sidecar as cached_location" do
       url = "https://example.com/app.dmg"
@@ -726,6 +763,58 @@ RSpec.describe Utils::Aria2c do
       strategy.fetch(timeout: 5.0)
       expect([strategy.cached_location.read, fallback_timeout.is_a?(Float) && fallback_timeout < 4.9])
         .to eq(["from-curl", true])
+    end
+
+    it "reports live aria2c progress via fetched_size while downloading in quiet mode" do
+      observed = T.let([], T::Array[T.nilable(Integer)])
+      allow(described_class).to receive(:download) do |_url, to:, on_progress:, **_opts|
+        observed << strategy.fetched_size
+        on_progress&.call(3, 7)
+        observed << strategy.fetched_size
+        Pathname(to).dirname.mkpath
+        Pathname(to).write "payload"
+        true
+      end
+
+      strategy.quiet!
+      strategy.fetch
+      observed << strategy.fetched_size
+      expect(observed).to eq([0, 3, 7])
+    end
+
+    it "exposes aria2c's reported total_size when HEAD did not provide @file_size" do
+      allow(strategy).to receive(:resolve_url_basename_time_file_size)
+        .and_return(["https://example.com/bottle.tar.gz", "bottle.tar.gz", nil, nil, nil, false])
+      observed_totals = T.let([], T::Array[T.nilable(Integer)])
+      allow(described_class).to receive(:download) do |_url, to:, on_progress:, **_opts|
+        observed_totals << strategy.total_size
+        on_progress&.call(3, 7)
+        observed_totals << strategy.total_size
+        Pathname(to).dirname.mkpath
+        Pathname(to).write "payload"
+        true
+      end
+
+      strategy.quiet!
+      strategy.fetch
+      expect(observed_totals).to eq([nil, 7])
+    end
+
+    it "returns 0 from fetched_size when a stale .incomplete.aria2 exists outside an active download" do
+      partial = strategy.temporary_path
+      partial.dirname.mkpath
+      partial.write("x" * 1024)
+      described_class.control_file(partial).write("control")
+
+      expect(strategy.fetched_size).to eq(0)
+    end
+
+    it "disables use_download_headers? while aria2c is active and restores it under HOMEBREW_NO_ARIA2C" do
+      active = CurlDownloadStrategy.new("https://example.com/app.dmg", "app", "1.0").use_download_headers?
+      ENV["HOMEBREW_NO_ARIA2C"] = "1"
+      disabled = CurlDownloadStrategy.new("https://example.com/app.dmg", "app", "1.0").use_download_headers?
+
+      expect([active, disabled]).to eq([false, true])
     end
   end
 end

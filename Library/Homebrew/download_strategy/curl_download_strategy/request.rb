@@ -48,6 +48,8 @@ class CurlDownloadStrategy
     unless @defer_filename
       downloaded = begin
         @using_aria2c = true
+        @aria2c_fetched_size = 0
+        @aria2c_total_size = nil
         Utils::Aria2c.download(
           resolved_url,
           to:,
@@ -62,9 +64,15 @@ class CurlDownloadStrategy
           user_agent:         _curl_user_agent,
           quiet:              quiet?,
           verbose:            Context.current.verbose?,
+          on_progress:        lambda do |fetched, total|
+            @aria2c_fetched_size = fetched
+            @aria2c_total_size = total if total
+          end,
         )
       ensure
         @using_aria2c = false
+        @aria2c_fetched_size = nil
+        @aria2c_total_size = nil
       end
       return if downloaded
     end
