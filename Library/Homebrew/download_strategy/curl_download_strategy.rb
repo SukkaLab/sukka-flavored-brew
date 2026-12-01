@@ -42,6 +42,8 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
     @last_modified = T.let(nil, T.nilable(Time))
     @fetch_end_time = T.let(nil, T.nilable(Time))
     @using_aria2c = T.let(false, T::Boolean)
+    @aria2c_fetched_size = T.let(nil, T.nilable(Integer))
+    @aria2c_total_size = T.let(nil, T.nilable(Integer))
 
     # Merge `:header` with `:headers`.
     headers ||= []
@@ -170,14 +172,13 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
 
   sig { override.returns(T.nilable(Integer)) }
   def total_size
-    @file_size
+    @file_size || @aria2c_total_size
   end
 
   sig { override.returns(T.nilable(Integer)) }
   def fetched_size
-    if @using_aria2c || Utils::Aria2c.control_file(temporary_path).exist?
-      return Utils::Aria2c.fetched_size(temporary_path, total_size: @file_size) || super
-    end
+    return @aria2c_fetched_size if @using_aria2c
+    return 0 if Utils::Aria2c.control_file(temporary_path).exist?
 
     super
   end
@@ -350,6 +351,8 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
     end_time = Time.now + timeout if timeout
     downloaded = begin
       @using_aria2c = true
+      @aria2c_fetched_size = 0
+      @aria2c_total_size = nil
       Utils::Aria2c.download(
         resolved_url,
         to:,
@@ -364,9 +367,15 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
         user_agent:         _curl_user_agent,
         quiet:              quiet?,
         verbose:            Context.current.verbose?,
+        on_progress:        lambda do |fetched, total|
+          @aria2c_fetched_size = fetched
+          @aria2c_total_size = total if total
+        end,
       )
     ensure
       @using_aria2c = false
+      @aria2c_fetched_size = nil
+      @aria2c_total_size = nil
     end
     return if downloaded
 
