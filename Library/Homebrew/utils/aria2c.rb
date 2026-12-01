@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require "fileutils"
+require "io/wait"
 require "utils/shell"
 
 module Utils
@@ -28,7 +29,10 @@ module Utils
       "ftp_proxy"   => "FTP_PROXY",
       "all_proxy"   => "ALL_PROXY",
     }.freeze, T::Hash[String, String])
-    STAT_BLOCK_SIZE = 512
+    PROGRESS_SUMMARY_INTERVAL_SECONDS = 1
+    PROGRESS_LINE_PATTERN = %r{\[#[0-9a-f]+\s+(\d+)B/(\d+)B}
+    PROGRESS_BUFFER_LIMIT = 4096
+    PROGRESS_READ_CHUNK_SIZE = 4096
     NO_PROGRESS_TIMEOUT = 60
     POLL_INTERVAL = 0.2
     TERMINATE_GRACE_PERIOD = 1.0
@@ -36,7 +40,9 @@ module Utils
                      :MAX_TRIES, :RETRY_WAIT_SECONDS, :CONNECT_TIMEOUT_SECONDS,
                      :IO_TIMEOUT_SECONDS, :MAX_ARIA2C_TIMEOUT_SECONDS,
                      :AUTO_SAVE_INTERVAL_SECONDS, :LOWEST_SPEED_LIMIT_BYTES,
-                     :SUPPORTED_SCHEMES, :PROXY_ENV_PAIRS, :STAT_BLOCK_SIZE,
+                     :SUPPORTED_SCHEMES, :PROXY_ENV_PAIRS,
+                     :PROGRESS_SUMMARY_INTERVAL_SECONDS, :PROGRESS_LINE_PATTERN,
+                     :PROGRESS_BUFFER_LIMIT, :PROGRESS_READ_CHUNK_SIZE,
                      :NO_PROGRESS_TIMEOUT, :POLL_INTERVAL, :TERMINATE_GRACE_PERIOD
 
     module_function
@@ -54,22 +60,6 @@ module Utils
     sig { params(path: T.any(Pathname, String)).returns(Pathname) }
     def control_file(path)
       Pathname.new("#{path}.aria2")
-    end
-
-    sig { params(path: Pathname, total_size: T.nilable(Integer)).returns(T.nilable(Integer)) }
-    def fetched_size(path, total_size: nil)
-      stat = begin
-        File.stat(path)
-      rescue Errno::ENOENT
-        nil
-      end
-      return if stat.nil?
-
-      blocks = stat.blocks
-      return if blocks.nil?
-
-      bytes = blocks * STAT_BLOCK_SIZE
-      total_size ? [bytes, total_size].min : bytes
     end
 
     sig { returns(Integer) }
@@ -94,6 +84,7 @@ module Utils
         quiet:               T::Boolean,
         verbose:             T::Boolean,
         no_progress_timeout: T.any(Integer, Float),
+        on_progress:         T.nilable(T.proc.params(fetched: Integer, total: T.nilable(Integer)).void),
       ).returns(T::Boolean)
     }
     def download(
@@ -110,7 +101,8 @@ module Utils
       user_agent: nil,
       quiet: false,
       verbose: false,
-      no_progress_timeout: NO_PROGRESS_TIMEOUT
+      no_progress_timeout: NO_PROGRESS_TIMEOUT,
+      on_progress: nil
     )
       destination = Pathname(to)
       control = control_file(destination)
@@ -131,14 +123,21 @@ module Utils
         FileUtils.rm_f(destination)
       end
 
+      show_output = !quiet && $stdout.tty?
+      capture_progress = if on_progress
+        !show_output
+      else
+        false
+      end
       args = build_args(
         url:,
         destination:,
         timeout:,
         referer:,
-        user_agent:  resolve_user_agent(user_agent),
-        quiet:,
+        user_agent:       resolve_user_agent(user_agent),
+        show_output:,
         verbose:,
+        capture_progress:,
       )
 
       succeeded = run_process(
@@ -146,10 +145,11 @@ module Utils
         args:,
         env:                 proxy_env_overrides,
         destination:,
-        show_output:         !quiet && $stdout.tty?,
+        show_output:,
         show_error:          verbose && !quiet,
         timeout:,
         no_progress_timeout:,
+        on_progress:         capture_progress ? on_progress : nil,
       )
 
       if succeeded && destination.exist? && !control.exist? &&
@@ -278,11 +278,24 @@ module Utils
         show_error:          T::Boolean,
         timeout:             T.nilable(T.any(Integer, Float)),
         no_progress_timeout: T.any(Integer, Float),
+        on_progress:         T.nilable(T.proc.params(fetched: Integer, total: T.nilable(Integer)).void),
       ).returns(T::Boolean)
     }
-    def run_process(aria2c, args:, env:, destination:, show_output:, show_error:, timeout:, no_progress_timeout:)
+    def run_process(
+      aria2c,
+      args:,
+      env:,
+      destination:,
+      show_output:,
+      show_error:,
+      timeout:,
+      no_progress_timeout:,
+      on_progress: nil
+    )
       # Keep `aria2c` in the foreground group when writing directly to a TTY to avoid `SIGTTOU` under `stty tostop`.
       pgroup = !show_output
+      pipe_r, pipe_w = IO.pipe if on_progress
+      pipe_r&.set_encoding(Encoding::BINARY)
       pid = begin
         Process.spawn(
           env,
@@ -290,25 +303,34 @@ module Utils
           *args,
           pgroup:,
           in:     File::NULL,
-          out:    show_output ? :out : File::NULL,
+          out:    pipe_w || (show_output ? :out : File::NULL),
           err:    show_error ? :err : File::NULL,
         )
       rescue SystemCallError
         nil
+      ensure
+        pipe_w&.close
       end
-      return false if pid.nil?
+      if pid.nil?
+        pipe_r&.close
+        return false
+      end
 
       reaped = T.let(false, T::Boolean)
+      progress_buffer = String.new(encoding: Encoding::BINARY)
       begin
         now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         deadline = now + timeout if timeout
         last_progress_at = now
         last_progress = progress_snapshot(destination)
+        last_reported_bytes = T.let(0, Integer)
 
         loop do
+          reported_bytes = drain_progress_pipe(pipe_r, progress_buffer, on_progress)
           _, status = Process.waitpid2(pid, Process::WNOHANG)
           if status
             reaped = true
+            drain_progress_pipe(pipe_r, progress_buffer, on_progress)
             return status.success? == true
           end
 
@@ -320,7 +342,8 @@ module Utils
           end
 
           snapshot = progress_snapshot(destination)
-          if snapshot != last_progress
+          if (reported_bytes && reported_bytes > last_reported_bytes) || snapshot != last_progress
+            last_reported_bytes = reported_bytes if reported_bytes && reported_bytes > last_reported_bytes
             last_progress = snapshot
             last_progress_at = now
           elsif now - last_progress_at >= no_progress_timeout
@@ -329,7 +352,16 @@ module Utils
             return false
           end
 
-          sleep POLL_INTERVAL
+          wait_time = if deadline
+            (deadline - now).clamp(0.0, POLL_INTERVAL)
+          else
+            POLL_INTERVAL
+          end
+          if pipe_r && !pipe_r.closed?
+            pipe_r.wait_readable(wait_time)
+          else
+            sleep wait_time
+          end
         end
       rescue Interrupt
         # On a foreground TTY (`!pgroup`), Ctrl-C already sends SIGINT to `aria2c`;
@@ -339,10 +371,73 @@ module Utils
         raise
       ensure
         terminate_process(pid, pgroup:) unless reaped
+        pipe_r&.close unless pipe_r&.closed?
         $stdout.puts if show_output && !show_error
       end
     end
     private_class_method :run_process
+
+    sig {
+      params(
+        pipe_r:      T.nilable(IO),
+        buffer:      String,
+        on_progress: T.nilable(T.proc.params(fetched: Integer, total: T.nilable(Integer)).void),
+      ).returns(T.nilable(Integer))
+    }
+    def drain_progress_pipe(pipe_r, buffer, on_progress)
+      return if pipe_r.nil? || pipe_r.closed? || on_progress.nil?
+
+      eof = T.let(false, T::Boolean)
+      loop do
+        buffer << pipe_r.read_nonblock(PROGRESS_READ_CHUNK_SIZE)
+      rescue IO::WaitReadable
+        break
+      rescue IOError
+        eof = true
+        pipe_r.close unless pipe_r.closed?
+        break
+      end
+
+      latest = T.let(nil, T.nilable(Integer))
+      while (newline = buffer.index("\n"))
+        line = buffer.slice!(0, newline + 1)
+        next if line.nil?
+
+        line_progress = parse_progress_line(line)
+        next if line_progress.nil?
+
+        latest, line_total = line_progress
+        on_progress.call(latest, line_total)
+      end
+
+      if eof && !buffer.empty?
+        if (tail_progress = parse_progress_line(buffer))
+          latest, tail_total = tail_progress
+          on_progress.call(latest, tail_total)
+        end
+        buffer.clear
+      elsif buffer.bytesize > PROGRESS_BUFFER_LIMIT
+        tail = buffer.byteslice(-256, 256)
+        buffer.replace(tail || "")
+      end
+
+      latest
+    end
+    private_class_method :drain_progress_pipe
+
+    sig { params(line: String).returns(T.nilable([Integer, T.nilable(Integer)])) }
+    def parse_progress_line(line)
+      match = PROGRESS_LINE_PATTERN.match(line)
+      return if match.nil?
+
+      fetched_str = match[1]
+      total_str = match[2]
+      return if fetched_str.nil? || total_str.nil?
+
+      total = total_str.to_i
+      [fetched_str.to_i, total.positive? ? total : nil]
+    end
+    private_class_method :parse_progress_line
 
     sig { params(path: Pathname).returns(T.nilable([T.nilable(Integer), Integer, Time])) }
     def progress_snapshot(path)
@@ -388,16 +483,17 @@ module Utils
 
     sig {
       params(
-        url:         String,
-        destination: Pathname,
-        timeout:     T.nilable(T.any(Integer, Float)),
-        referer:     T.nilable(String),
-        user_agent:  String,
-        quiet:       T::Boolean,
-        verbose:     T::Boolean,
+        url:              String,
+        destination:      Pathname,
+        timeout:          T.nilable(T.any(Integer, Float)),
+        referer:          T.nilable(String),
+        user_agent:       String,
+        show_output:      T::Boolean,
+        verbose:          T::Boolean,
+        capture_progress: T::Boolean,
       ).returns(T::Array[String])
     }
-    def build_args(url:, destination:, timeout:, referer:, user_agent:, quiet:, verbose:)
+    def build_args(url:, destination:, timeout:, referer:, user_agent:, show_output:, verbose:, capture_progress:)
       conns = connections.to_s
       connect_timeout = CONNECT_TIMEOUT_SECONDS
       io_timeout = IO_TIMEOUT_SECONDS
@@ -439,7 +535,15 @@ module Utils
       args << "--ca-certificate=#{ssl_cert_file}" if ssl_cert_file.present?
       args << "--referer=#{referer}" if referer.present?
 
-      if quiet || !$stdout.tty?
+      if capture_progress
+        args.push(
+          "--show-console-readout=false",
+          "--human-readable=false",
+          "--enable-color=false",
+          "--console-log-level=error",
+          "--summary-interval=#{PROGRESS_SUMMARY_INTERVAL_SECONDS}",
+        )
+      elsif !show_output
         args << "--quiet=true"
       elsif verbose
         args << "--console-log-level=info" << "--summary-interval=5"
